@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kassa</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="theme-color" content="#064e3b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore-compat.js"></script>
+<style>html,body{-webkit-tap-highlight-color:transparent;background:#e7e5e4;}</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const LS_KEY = 'kassa_fb_config';
+
+const DEFAULT_DATA = {
+  accounts: [
+    { id: 'acc_checking', name: 'Joint Checking', type: 'checking', startingBalance: 0 },
+  ],
+  categoryGroups: [
+    { id: 'grp_obligations', name: 'Immediate Obligations', categories: [
+      { id: 'cat_rent', name: 'Rent / Mortgage' },
+      { id: 'cat_electric', name: 'Electricity' },
+      { id: 'cat_internet', name: 'Internet & Phone' },
+      { id: 'cat_insurance', name: 'Insurance' },
+    ]},
+    { id: 'grp_everyday', name: 'Everyday Expenses', categories: [
+      { id: 'cat_groceries', name: 'Groceries' },
+      { id: 'cat_transport', name: 'Transportation' },
+      { id: 'cat_dining', name: 'Dining Out' },
+    ]},
+    { id: 'grp_true', name: 'True Expenses', categories: [
+      { id: 'cat_car', name: 'Car Maintenance' },
+      { id: 'cat_medical', name: 'Medical' },
+      { id: 'cat_home', name: 'Home Maintenance' },
+      { id: 'cat_clothing', name: 'Clothing' },
+    ]},
+    { id: 'grp_qol', name: 'Quality of Life', categories: [
+      { id: 'cat_fun', name: 'Entertainment' },
+      { id: 'cat_subs', name: 'Subscriptions' },
+      { id: 'cat_gifts', name: 'Gifts' },
+      { id: 'cat_vacation', name: 'Vacation' },
+    ]},
+    { id: 'grp_savings', name: 'Savings Goals', categories: [
+      { id: 'cat_emergency', name: 'Emergency Fund' },
+    ]},
+  ],
+  transactions: [],
+  budgetAssignments: {},
+};
+
+const inputCls = "w-full bg-white border border-stone-200 rounded-xl px-3 py-2.5 text-sm text-stone-800 focus:outline-none focus:border-emerald-600";
+
+// ---------- helpers ----------
+const uid = (p='id') => `${p}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,7)}`;
+const todayStr = () => new Date().toISOString().slice(0,10);
+const monthKeyOf = (d) => d.slice(0,7);
+
+function shiftMonth(month, delta) {
+  let [y,m] = month.split('-').map(Number);
+  m += delta;
+  while (m > 12) { m -= 12; y += 1; }
+  while (m < 1) { m += 12; y -= 1; }
+  return `${y}-${String(m).padStart(2,'0')}`;
+}
+function monthLabel(month) {
+  const [y,m] = month.split('-').map(Number);
+  return new Date(y, m-1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+function fmt(n) {
+  return new Intl.NumberFormat('fi-FI', { style: 'currency', currency: 'EUR' }).format(Number(n)||0);
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// ---------- calculations ----------
+function accountBalance(data, accId) {
+  const acc = data.accounts.find(a => a.id === accId);
+  let total = acc ? (acc.startingBalance || 0) : 0;
+  for (const t of data.transactions) if (t.accountId === accId) total += t.amount;
+  return total;
+}
+function totalBalance(data) {
+  return data.accounts.reduce((s,a) => s + accountBalance(data, a.id), 0);
+}
+function readyToAssign(data) {
+  let total = data.accounts.reduce((s,a) => s + (a.startingBalance||0), 0);
+  for (const t of data.transactions) if (t.type === 'income') total += t.amount;
+  for (const monthAssigns of Object.values(data.budgetAssignments)) {
+    for (const v of Object.values(monthAssigns)) total -= (v||0);
+  }
+  return total;
+}
+function assignedFor(data, catId, month) {
+  return (data.budgetAssignments[month] && data.budgetAssignments[month][catId]) || 0;
+}
+function activityFor(data, catId, month) {
+  let total = 0;
+  for (const t of data.transactions) {
+    if (t.type === 'category' && t.categoryId === catId && monthKeyOf(t.date) === month) total += t.amount;
+  }
+  return total;
+}
+function availableFor(data, catId, month) {
+  let total = 0;
+  for (const [m, assigns] of Object.entries(data.budgetAssignments)) {
+    if (m <= month && assigns[catId]) total += assigns[catId];
+  }
+  for (const t of data.transactions) {
+    if (t.type === 'category' && t.categoryId === catId && monthKeyOf(t.date) <= month) total += t.amount;
+  }
+  return total;
+}
+function findCategory(data, catId) {
+  for (const g of data.categoryGroups) {
+    const c = g.categories.find(c => c.id === catId);
+    if (c) return { ...c, groupName: g.name };
+  }
+  return null;
+}
+
+// ---------- icons (inline SVG, no icon library needed) ----------
+function icon(name, size, extraClass) {
+  size = size || 20; extraClass = extraClass || '';
+  const common = `width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${extraClass}"`;
+  const paths = {
+    plus: `<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>`,
+    x: `<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>`,
+    chevronLeft: `<polyline points="15 18 9 12 15 6"/>`,
+    chevronRight: `<polyline points="9 18 15 12 9 6"/>`,
+    check: `<polyline points="20 6 9 17 4 12"/>`,
+    trash: `<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>`,
+    refresh: `<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/>`,
+    wallet: `<path d="M21 7H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a1 1 0 0 0 1-1v-9a2 2 0 0 0-1-2z"/><path d="M3 7V5a2 2 0 0 1 2-2h13"/><circle cx="17" cy="13" r="1.3" fill="currentColor" stroke="none"/>`,
+    receipt: `<path d="M5 3h14v18l-2.5-1.5L14 21l-2.5-1.5L9 21l-2.5-1.5L4 21V3z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="13" y2="15"/>`,
+    landmark: `<line x1="3" y1="22" x2="21" y2="22"/><line x1="6" y1="18" x2="6" y2="11"/><line x1="10" y1="18" x2="10" y2="11"/><line x1="14" y1="18" x2="14" y2="11"/><line x1="18" y1="18" x2="18" y2="11"/><polygon points="12 2 21 9 3 9"/>`,
+  };
+  return `<svg ${common}>${paths[name]||''}</svg>`;
+}
+
+// ---------- small UI builders ----------
+function field(label, innerHtml) {
+  return `<div class="mb-3"><label class="block text-xs font-medium text-stone-500 mb-1">${label}</label>${innerHtml}</div>`;
+}
+function modalShell(title, innerHtml) {
+  return `
+    <div class="absolute inset-0 z-50 flex items-end justify-center">
+      <div class="absolute inset-0 bg-black/40" data-action="close-modal"></div>
+      <div class="relative bg-stone-50 w-full rounded-t-3xl px-5 pt-4 pb-6 overflow-y-auto" style="max-height:85vh">
+        <div class="w-10 h-1 bg-stone-300 rounded-full mx-auto mb-3"></div>
+        <div class="flex items-center justify-between mb-4">
+          <h3 class="text-base font-bold text-stone-800">${title}</h3>
+          <button data-action="close-modal" class="text-stone-400 p-1">${icon('x',20)}</button>
+        </div>
+        ${innerHtml}
+      </div>
+    </div>`;
+}
+function optionsHtml(items, selectedId) {
+  return items.map(it => `<option value="${it.id}" ${it.id===selectedId?'selected':''}>${escapeHtml(it.name)}</option>`).join('');
+}
+function categoryOptionsHtml(categoryGroups, selectedId) {
+  return categoryGroups.map(g => `<optgroup label="${escapeHtml(g.name)}">${g.categories.map(c=>`<option value="${c.id}" ${c.id===selectedId?'selected':''}>${escapeHtml(c.name)}</option>`).join('')}</optgroup>`).join('');
+}
+
+// ---------- tab renderers ----------
+function renderBudgetTab(d) {
+  const rta = readyToAssign(d);
+  const rtaColor = rta < -0.005 ? 'text-red-300' : rta > 0.005 ? 'text-amber-300' : 'text-stone-200';
+  let rtaNote = 'Assign this to your categories below.';
+  if (rta < -0.005) rtaNote = "You've assigned more than you have.";
+  if (Math.abs(rta) < 0.005) rtaNote = 'Every euro has a job.';
+  const groupsHtml = d.categoryGroups.map(g => renderCategoryGroup(g, d)).join('');
+
+  return `
+    <div class="px-4 pt-4 pb-4">
+      <div class="flex items-center justify-between mb-4">
+        <button data-action="prev-month" class="p-2 -ml-2 rounded-full text-stone-400 active:bg-stone-200">${icon('chevronLeft',20)}</button>
+        <div class="text-sm font-semibold text-stone-700 tracking-wide">${monthLabel(appState.month)}</div>
+        <button data-action="next-month" class="p-2 -mr-2 rounded-full text-stone-400 active:bg-stone-200">${icon('chevronRight',20)}</button>
+      </div>
+      <div class="bg-emerald-900 rounded-2xl px-5 py-4 mb-5 border-y-2 border-amber-500 flex items-center justify-between">
+        <div>
+          <div class="text-xs uppercase tracking-widest text-emerald-300 font-semibold">Ready to Assign</div>
+          <div class="font-mono text-2xl font-bold mt-0.5 ${rtaColor}">${fmt(rta)}</div>
+          <div class="text-xs text-emerald-300 mt-1">${rtaNote}</div>
+        </div>
+        ${Math.abs(rta) < 0.005 ? `<div class="text-emerald-300 flex-shrink-0">${icon('check',26)}</div>` : ''}
+      </div>
+      <div class="flex items-center text-xs uppercase tracking-wider text-stone-400 font-semibold mb-1">
+        <div class="flex-1">Category</div>
+        <div class="w-16 flex-shrink-0 text-right">Assigned</div>
+        <div class="w-16 flex-shrink-0 text-right">Activity</div>
+        <div class="w-16 flex-shrink-0 text-right">Available</div>
+      </div>
+      ${groupsHtml || `<div class="text-center text-stone-400 text-sm mt-8">No categories yet.</div>`}
+      <button data-action="open-cats" class="mt-2 w-full text-center text-sm text-emerald-800 font-medium py-2.5 border border-dashed border-stone-300 rounded-xl">Manage categories</button>
+    </div>`;
+}
+function renderCategoryGroup(g, d) {
+  const total = g.categories.reduce((s,c) => s + availableFor(d, c.id, appState.month), 0);
+  const rows = g.categories.map(c => renderCategoryRow(c, d)).join('') || `<div class="text-xs text-stone-400 py-1.5">No categories in this group yet.</div>`;
+  return `
+    <div class="mb-3">
+      <div class="flex items-center justify-between py-1.5 border-b-2 border-amber-400 mb-0.5">
+        <div class="text-xs font-bold uppercase tracking-wide text-emerald-800">${escapeHtml(g.name)}</div>
+        <div class="font-mono text-xs text-stone-500">${fmt(total)}</div>
+      </div>
+      ${rows}
+    </div>`;
+}
+function renderCategoryRow(c, d) {
+  const assigned = assignedFor(d, c.id, appState.month);
+  const activity = activityFor(d, c.id, appState.month);
+  const available = availableFor(d, c.id, appState.month);
+  const availColor = available < -0.005 ? 'text-red-700' : available > 0.005 ? 'text-emerald-700' : 'text-stone-400';
+  return `
+    <div class="flex items-center py-2 border-b border-stone-100">
+      <div class="flex-1 min-w-0 text-sm text-stone-700 truncate pr-2">${escapeHtml(c.name)}</div>
+      <div class="w-16 flex-shrink-0">
+        <input type="number" step="0.01" inputmode="decimal" placeholder="0.00" value="${assigned ? assigned : ''}"
+          data-action="assign" data-cat-id="${c.id}"
+          class="w-full text-right font-mono text-xs bg-transparent border-b border-transparent focus:border-emerald-600 focus:outline-none text-stone-700 py-0.5" />
+      </div>
+      <div class="w-16 flex-shrink-0 text-right font-mono text-xs text-stone-400">${activity !== 0 ? fmt(activity) : '—'}</div>
+      <div class="w-16 flex-shrink-0 text-right font-mono text-xs font-semibold ${availColor}">${fmt(available)}</div>
+    </div>`;
+}
+function renderTransactionsTab(d) {
+  const filter = appState.txFilterAcc || 'all';
+  const list = d.transactions
+    .filter(t => filter === 'all' || t.accountId === filter)
+    .sort((a,b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  const rows = list.map(t => renderTxRow(t, d)).join('') || `<div class="text-center text-stone-400 text-sm mt-10">No transactions yet. Tap + to add one.</div>`;
+
+  return `
+    <div class="px-4 pt-4 pb-4">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="text-lg font-bold text-stone-800">Transactions</h2>
+        <select data-action="filter-acc" class="text-xs bg-white border border-stone-200 rounded-lg px-2 py-1.5 text-stone-600 focus:outline-none">
+          <option value="all" ${filter==='all'?'selected':''}>All accounts</option>
+          ${optionsHtml(d.accounts, filter==='all'?null:filter)}
+        </select>
+      </div>
+      <div class="space-y-1.5">${rows}</div>
+    </div>`;
+}
+function renderTxRow(t, d) {
+  const acc = d.accounts.find(a => a.id === t.accountId);
+  let subtitle, amountColor;
+  if (t.type === 'category') {
+    const cat = findCategory(d, t.categoryId);
+    subtitle = `${cat ? escapeHtml(cat.name) : 'Uncategorized'} · ${acc ? escapeHtml(acc.name) : '—'}`;
+    amountColor = t.amount < 0 ? 'text-stone-700' : 'text-emerald-700';
+  } else if (t.type === 'income') {
+    subtitle = `Income · ${acc ? escapeHtml(acc.name) : '—'}`;
+    amountColor = 'text-emerald-700';
+  } else {
+    subtitle = `Transfer · ${acc ? escapeHtml(acc.name) : '—'}`;
+    amountColor = 'text-stone-400';
+  }
+  return `
+    <button data-action="edit-tx" data-id="${t.id}" class="w-full flex items-center justify-between bg-white rounded-xl px-3 py-2.5 text-left border border-stone-100 active:bg-stone-50">
+      <div class="min-w-0 flex-1 pr-3">
+        <div class="text-sm font-medium text-stone-800 truncate">${escapeHtml(t.payee || '(no payee)')}</div>
+        <div class="text-xs text-stone-400 truncate">${subtitle} · ${t.date}</div>
+      </div>
+      <div class="font-mono text-sm font-semibold flex-shrink-0 ${amountColor}">${fmt(t.amount)}</div>
+    </button>`;
+}
+function renderAccountsTab(d) {
+  const total = totalBalance(d);
+  const rows = d.accounts.map(a => {
+    const bal = accountBalance(d, a.id);
+    return `
+      <button data-action="edit-acc" data-id="${a.id}" class="w-full flex items-center justify-between bg-white rounded-xl px-4 py-3 border border-stone-100 active:bg-stone-50">
+        <div>
+          <div class="text-sm font-medium text-stone-800">${escapeHtml(a.name)}</div>
+          <div class="text-xs text-stone-400 capitalize">${a.type}</div>
+        </div>
+        <div class="font-mono text-sm font-semibold ${bal < -0.005 ? 'text-red-700' : 'text-stone-700'}">${fmt(bal)}</div>
+      </button>`;
+  }).join('') || `<div class="text-center text-stone-400 text-sm mt-8">No accounts yet.</div>`;
+
+  return `
+    <div class="px-4 pt-4 pb-4">
+      <h2 class="text-lg font-bold text-stone-800 mb-1">Accounts</h2>
+      <div class="text-sm text-stone-400 mb-4">Total balance <span class="font-mono text-stone-700 font-semibold">${fmt(total)}</span></div>
+      <div class="space-y-2">${rows}</div>
+      <button data-action="open-add-acc" class="mt-4 w-full text-center text-sm text-emerald-800 font-medium py-2.5 border border-dashed border-stone-300 rounded-xl">+ Add account</button>
+    </div>`;
+}
+function renderBottomNav() {
+  const tabs = [['budget','Budget','wallet'],['transactions','Transactions','receipt'],['accounts','Accounts','landmark']];
+  const btns = tabs.map(([id,label,ic]) => `
+    <button data-action="set-tab" data-tab="${id}" class="flex-1 flex flex-col items-center gap-0.5 py-2.5 ${appState.tab===id?'text-emerald-800':'text-stone-400'}">
+      ${icon(ic,20)}
+      <span class="text-xs font-medium">${label}</span>
+    </button>`).join('');
+  return `<div class="flex border-t border-stone-200 bg-white flex-shrink-0" style="padding-bottom:env(safe-area-inset-bottom)">${btns}</div>`;
+}
+
+// ---------- modals ----------
+function renderModal() {
+  const m = appState.modal;
+  if (!m) return '';
+  if (m.kind === 'tx') return renderTxModal(m);
+  if (m.kind === 'acc') return renderAccModal(m);
+  if (m.kind === 'cats') return renderCatsModal(m);
+  return '';
+}
+function renderTxModal(m) {
+  const d = appState.data;
+  const initial = m.initial;
+  const isEdit = !!initial;
+  const firstAccountId = (d.accounts[0] && d.accounts[0].id) || '';
+  const secondAccountId = (d.accounts.find(a => a.id !== firstAccountId) || {}).id || firstAccountId;
+  const firstCategoryId = (d.categoryGroups.flatMap(g => g.categories)[0] || {}).id || '';
+
+  let initFrom = firstAccountId, initTo = secondAccountId, initAmount = '';
+  let initAccountId = firstAccountId, initCategoryId = firstCategoryId, initPayee = '', initMemo = '', initDate = todayStr();
+
+  if (initial) {
+    initDate = initial.date;
+    initMemo = initial.memo || '';
+    if (initial.type === 'transfer') {
+      const partner = d.transactions.find(t => t.transferId === initial.transferId && t.id !== initial.id);
+      const neg = initial.amount < 0 ? initial : partner;
+      const pos = initial.amount < 0 ? partner : initial;
+      initFrom = neg ? neg.accountId : initFrom;
+      initTo = pos ? pos.accountId : initTo;
+      initAmount = pos ? String(Math.abs(pos.amount)) : '';
+    } else {
+      initAmount = String(Math.abs(initial.amount));
+      initAccountId = initial.accountId;
+      initPayee = initial.payee || '';
+      if (initial.type === 'category') initCategoryId = initial.categoryId;
+    }
+  }
+
+  const title = isEdit ? `Edit ${m.activeType === 'category' ? 'spending' : m.activeType}` : 'Add transaction';
+  const typeSwitch = !isEdit ? `
+    <div class="flex gap-1 mb-3 bg-stone-200 rounded-xl p-1">
+      ${[['category','Spending'],['income','Income'],['transfer','Transfer']].map(([k,l]) => `
+        <button data-action="set-type" data-type="${k}" class="flex-1 text-xs font-semibold py-2 rounded-lg ${m.activeType===k?'bg-white text-emerald-800 shadow-sm':'text-stone-500'}">${l}</button>
+      `).join('')}
+    </div>` : '';
+
+  const accountField = m.activeType === 'transfer' ? `
+      ${field('From', `<select id="tx-from" class="${inputCls}">${optionsHtml(d.accounts, initFrom)}</select>`)}
+      ${field('To', `<select id="tx-to" class="${inputCls}">${optionsHtml(d.accounts, initTo)}</select>`)}
+    ` : field('Account', `<select id="tx-account" class="${inputCls}">${optionsHtml(d.accounts, initAccountId)}</select>`);
+
+  const categoryField = m.activeType === 'category' ? field('Category', `<select id="tx-category" class="${inputCls}">${categoryOptionsHtml(d.categoryGroups, initCategoryId)}</select>`) : '';
+  const signSwitch = m.activeType === 'category' ? `
+      <div class="flex bg-stone-200 rounded-xl p-1 flex-shrink-0">
+        <button data-action="set-sign" data-sign="out" class="w-9 rounded-lg text-base font-bold ${m.sign==='out'?'bg-white text-red-700 shadow-sm':'text-stone-400'}">−</button>
+        <button data-action="set-sign" data-sign="in" class="w-9 rounded-lg text-base font-bold ${m.sign==='in'?'bg-white text-emerald-700 shadow-sm':'text-stone-400'}">+</button>
+      </div>` : '';
+  const payeeField = m.activeType !== 'transfer' ? field('Payee', `<input id="tx-payee" value="${escapeHtml(initPayee)}" placeholder="${m.activeType==='income'?'e.g. Salary':'e.g. K-Market'}" class="${inputCls}" />`) : '';
+
+  return modalShell(title, `
+    ${typeSwitch}
+    ${field('Date', `<input id="tx-date" type="date" value="${initDate}" class="${inputCls}" />`)}
+    ${accountField}
+    ${categoryField}
+    ${field('Amount', `<div class="flex gap-2">${signSwitch}<input id="tx-amount" type="number" step="0.01" inputmode="decimal" placeholder="0.00" value="${escapeHtml(initAmount)}" class="${inputCls} font-mono flex-1" /></div>`)}
+    ${payeeField}
+    ${field('Memo (optional)', `<input id="tx-memo" value="${escapeHtml(initMemo)}" class="${inputCls}" />`)}
+    ${m.error ? `<div class="text-xs text-red-600 mb-2">${escapeHtml(m.error)}</div>` : ''}
+    <div class="flex gap-2 mt-2">
+      ${isEdit ? `<button data-action="delete-tx" class="p-2.5 rounded-xl border border-red-200 text-red-600">${icon('trash',18)}</button>` : ''}
+      <button data-action="close-modal" class="flex-1 py-2.5 rounded-xl border border-stone-200 text-stone-600 font-medium text-sm">Cancel</button>
+      <button data-action="save-tx" class="flex-1 py-2.5 rounded-xl bg-emerald-800 text-white font-medium text-sm">Save</button>
+    </div>`);
+}
+function renderAccModal(m) {
+  const initial = m.initial;
+  const name = initial ? initial.name : '';
+  const type = initial ? initial.type : 'checking';
+  const bal = initial ? String(initial.startingBalance) : '0';
+  const types = [['checking','Checking'],['savings','Savings'],['credit','Credit card'],['cash','Cash']];
+  const typeOptions = types.map(([v,l]) => `<option value="${v}" ${v===type?'selected':''}>${l}</option>`).join('');
+
+  return modalShell(initial ? 'Edit account' : 'Add account', `
+    ${field('Name', `<input id="acc-name" value="${escapeHtml(name)}" placeholder="e.g. Joint Checking" class="${inputCls}" />`)}
+    ${field('Type', `<select id="acc-type" class="${inputCls}">${typeOptions}</select>`)}
+    ${field(initial ? 'Starting balance' : 'Current balance', `<input id="acc-bal" type="number" step="0.01" inputmode="decimal" value="${escapeHtml(bal)}" class="${inputCls} font-mono" />`)}
+    ${m.error ? `<div class="text-xs text-red-600 mb-2">${escapeHtml(m.error)}</div>` : ''}
+    <div class="flex gap-2 mt-2">
+      ${initial ? `<button data-action="delete-acc" class="p-2.5 rounded-xl border border-red-200 text-red-600">${icon('trash',18)}</button>` : ''}
+      <button data-action="close-modal" class="flex-1 py-2.5 rounded-xl border border-stone-200 text-stone-600 font-medium text-sm">Cancel</button>
+      <button data-action="save-acc" class="flex-1 py-2.5 rounded-xl bg-emerald-800 text-white font-medium text-sm">Save</button>
+    </div>`);
+}
+function renderCatsModal(m) {
+  const groupsHtml = m.draftGroups.map(g => `
+    <div class="mb-4">
+      <div class="flex items-center gap-2 mb-1.5">
+        <input data-action="rename-group" data-group="${g.id}" value="${escapeHtml(g.name)}" class="flex-1 bg-transparent text-xs font-bold uppercase tracking-wide text-emerald-800 border-b-2 border-amber-400 px-0.5 py-1 focus:outline-none" />
+        <button data-action="del-group" data-group="${g.id}" class="text-stone-300 p-1 flex-shrink-0">${icon('trash',14)}</button>
+      </div>
+      ${g.categories.map(c => `
+        <div class="flex items-center gap-2 mb-1 pl-2">
+          <input data-action="rename-cat" data-group="${g.id}" data-cat="${c.id}" value="${escapeHtml(c.name)}" class="flex-1 bg-white border border-stone-200 rounded-lg px-2 py-1.5 text-sm text-stone-700 focus:outline-none focus:border-emerald-500" />
+          <button data-action="del-cat" data-group="${g.id}" data-cat="${c.id}" class="text-stone-300 p-1 flex-shrink-0">${icon('x',16)}</button>
+        </div>`).join('')}
+      <button data-action="add-cat" data-group="${g.id}" class="text-xs text-emerald-700 pl-2 mt-1 font-medium">+ Add category</button>
+    </div>`).join('');
+
+  return modalShell('Manage categories', `
+    ${groupsHtml}
+    <button data-action="add-group" class="w-full text-center text-sm text-emerald-800 font-medium py-2.5 border border-dashed border-stone-300 rounded-xl mb-3">+ Add group</button>
+    <button data-action="save-cats" class="w-full py-2.5 rounded-xl bg-emerald-800 text-white font-medium text-sm">Done</button>`);
+}
+
+// ---------- paint ----------
+function paint() {
+  const root = document.getElementById('root');
+  if (appState.loading || !appState.data) {
+    root.innerHTML = `<div class="fixed inset-0 flex items-center justify-center bg-stone-100">${icon('refresh',28,'animate-spin text-emerald-700')}</div>`;
+    return;
+  }
+  const d = appState.data;
+  root.innerHTML = `
+    <div class="fixed inset-0 flex justify-center bg-stone-200">
+      <div class="w-full max-w-md h-full bg-stone-100 flex flex-col relative overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-3 bg-stone-50 border-b border-stone-200 flex-shrink-0">
+          <div class="text-sm font-bold text-emerald-900 tracking-tight">Kassa</div>
+          <button data-action="refresh" class="text-stone-400 p-1.5 -mr-1.5">${icon('refresh',15, appState.refreshing ? 'animate-spin' : '')}</button>
+        </div>
+        ${appState.saveError ? `<div class="bg-red-50 text-red-700 text-xs px-4 py-1.5 text-center flex-shrink-0">Couldn't save — check your connection.</div>` : ''}
+        <div class="flex-1 overflow-y-auto">
+          ${appState.tab === 'budget' ? renderBudgetTab(d) : ''}
+          ${appState.tab === 'transactions' ? renderTransactionsTab(d) : ''}
+          ${appState.tab === 'accounts' ? renderAccountsTab(d) : ''}
+        </div>
+        <button data-action="open-add-tx" class="absolute bottom-20 right-4 bg-emerald-800 text-white rounded-full p-3.5 shadow-lg z-20">${icon('plus',22)}</button>
+        ${renderBottomNav()}
+        ${renderModal()}
+      </div>
+    </div>`;
+}
+function rerender() {
+  if (pendingData && !appState.modal && !isEditingField) {
+    appState.data = pendingData;
+    pendingData = null;
+  }
+  paint();
+}
+
+// ---------- mutations ----------
+function persist(next) {
+  appState.data = next;
+  appState.saveError = false;
+  rerender();
+  docRef.set(next).catch(() => { appState.saveError = true; rerender(); });
+}
+function commitAssign(catId, month, value) {
+  const next = {
+    ...appState.data,
+    budgetAssignments: { ...appState.data.budgetAssignments, [month]: { ...(appState.data.budgetAssignments[month]||{}), [catId]: value } },
+  };
+  persist(next);
+}
+function openTxModal(initial) {
+  appState.modal = { kind: 'tx', initial, activeType: initial ? initial.type : 'category', sign: initial ? (initial.amount < 0 ? 'out':'in') : 'out', error: '' };
+  rerender();
+}
+function openAccModal(initial) {
+  appState.modal = { kind: 'acc', initial, error: '' };
+  rerender();
+}
+function commitTx(payload, oldTransferId) {
+  let txs = [...appState.data.transactions];
+  if (Array.isArray(payload)) {
+    if (oldTransferId) txs = txs.filter(t => t.transferId !== oldTransferId);
+    txs.push(...payload);
+  } else {
+    const idx = txs.findIndex(t => t.id === payload.id);
+    if (idx >= 0) txs[idx] = payload; else txs.push(payload);
+  }
+  persist({ ...appState.data, transactions: txs });
+  appState.modal = null;
+  rerender();
+}
+function saveTxFromModal() {
+  const m = appState.modal;
+  const d = appState.data;
+  const date = document.getElementById('tx-date').value;
+  const amt = parseFloat(document.getElementById('tx-amount').value);
+
+  if (!amt || amt <= 0) { m.error = 'Enter an amount greater than 0.'; paint(); return; }
+  if (!date) { m.error = 'Pick a date.'; paint(); return; }
+
+  if (m.activeType === 'category') {
+    const categoryId = document.getElementById('tx-category').value;
+    const accountId = document.getElementById('tx-account').value;
+    const payee = document.getElementById('tx-payee').value.trim();
+    const memo = document.getElementById('tx-memo').value.trim();
+    if (!categoryId) { m.error = 'Add a category first (Manage categories).'; paint(); return; }
+    commitTx({
+      id: (m.initial && m.initial.id) || uid('tx'), date, accountId, type: 'category', categoryId,
+      payee: payee || (m.sign === 'out' ? 'Expense' : 'Refund'), memo,
+      amount: m.sign === 'out' ? -amt : amt, transferId: null,
+    }, null);
+  } else if (m.activeType === 'income') {
+    const accountId = document.getElementById('tx-account').value;
+    const payee = document.getElementById('tx-payee').value.trim();
+    const memo = document.getElementById('tx-memo').value.trim();
+    commitTx({
+      id: (m.initial && m.initial.id) || uid('tx'), date, accountId, type: 'income', categoryId: null,
+      payee: payee || 'Income', memo, amount: amt, transferId: null,
+    }, null);
+  } else {
+    const fromAccountId = document.getElementById('tx-from').value;
+    const toAccountId = document.getElementById('tx-to').value;
+    const memo = document.getElementById('tx-memo').value.trim();
+    if (fromAccountId === toAccountId) { m.error = 'Pick two different accounts.'; paint(); return; }
+    const fromAcc = d.accounts.find(a => a.id === fromAccountId);
+    const toAcc = d.accounts.find(a => a.id === toAccountId);
+    const transferId = uid('xfer');
+    commitTx([
+      { id: uid('tx'), date, accountId: fromAccountId, type: 'transfer', categoryId: null, payee: `Transfer to ${toAcc?toAcc.name:''}`, memo, amount: -amt, transferId },
+      { id: uid('tx'), date, accountId: toAccountId, type: 'transfer', categoryId: null, payee: `Transfer from ${fromAcc?fromAcc.name:''}`, memo, amount: amt, transferId },
+    ], m.initial ? m.initial.transferId : null);
+  }
+}
+function deleteTxFromModal() {
+  const initial = appState.modal.initial;
+  if (!initial) return;
+  const txs = initial.type === 'transfer'
+    ? appState.data.transactions.filter(t => t.transferId !== initial.transferId)
+    : appState.data.transactions.filter(t => t.id !== initial.id);
+  persist({ ...appState.data, transactions: txs });
+  appState.modal = null;
+  rerender();
+}
+function saveAccFromModal() {
+  const m = appState.modal;
+  const name = document.getElementById('acc-name').value.trim();
+  const type = document.getElementById('acc-type').value;
+  const b = parseFloat(document.getElementById('acc-bal').value);
+  if (!name) { m.error = 'Give the account a name.'; paint(); return; }
+  const acc = { id: (m.initial && m.initial.id) || uid('acc'), name, type, startingBalance: isNaN(b) ? 0 : b };
+  const accs = [...appState.data.accounts];
+  const idx = accs.findIndex(a => a.id === acc.id);
+  if (idx >= 0) accs[idx] = acc; else accs.push(acc);
+  persist({ ...appState.data, accounts: accs });
+  appState.modal = null;
+  rerender();
+}
+function deleteAccFromModal() {
+  const initial = appState.modal.initial;
+  if (!initial) return;
+  persist({ ...appState.data, accounts: appState.data.accounts.filter(a => a.id !== initial.id) });
+  appState.modal = null;
+  rerender();
+}
+
+// ---------- event delegation ----------
+function onRootFocusIn(e) {
+  if (e.target.matches && e.target.matches('input, select, textarea')) isEditingField = true;
+}
+function onRootFocusOut(e) {
+  const t = e.target;
+  const action = t.dataset ? t.dataset.action : null;
+  if (action === 'assign') {
+    commitAssign(t.dataset.catId, appState.month, parseFloat(t.value) || 0);
+  } else if (action === 'rename-group') {
+    const g = appState.modal.draftGroups.find(g => g.id === t.dataset.group);
+    if (g) g.name = t.value;
+  } else if (action === 'rename-cat') {
+    const g = appState.modal.draftGroups.find(g => g.id === t.dataset.group);
+    const c = g && g.categories.find(c => c.id === t.dataset.cat);
+    if (c) c.name = t.value;
+  }
+  isEditingField = false;
+  rerender();
+}
+function onRootChange(e) {
+  const t = e.target;
+  if (t.dataset && t.dataset.action === 'filter-acc') {
+    appState.txFilterAcc = t.value;
+    paint();
+  }
+}
+function onRootClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+
+  if (action === 'set-tab') { appState.tab = el.dataset.tab; paint(); }
+  else if (action === 'prev-month') { appState.month = shiftMonth(appState.month, -1); paint(); }
+  else if (action === 'next-month') { appState.month = shiftMonth(appState.month, 1); paint(); }
+  else if (action === 'refresh') {
+    appState.refreshing = true; paint();
+    docRef.get({ source: 'server' }).then(() => { appState.refreshing = false; paint(); }).catch(() => { appState.refreshing = false; paint(); });
+  }
+  else if (action === 'open-add-tx') openTxModal(null);
+  else if (action === 'edit-tx') openTxModal(appState.data.transactions.find(t => t.id === el.dataset.id));
+  else if (action === 'open-add-acc') openAccModal(null);
+  else if (action === 'edit-acc') openAccModal(appState.data.accounts.find(a => a.id === el.dataset.id));
+  else if (action === 'open-cats') { appState.modal = { kind: 'cats', draftGroups: JSON.parse(JSON.stringify(appState.data.categoryGroups)) }; paint(); }
+  else if (action === 'close-modal') { appState.modal = null; rerender(); }
+  else if (action === 'set-type') { appState.modal.activeType = el.dataset.type; paint(); }
+  else if (action === 'set-sign') { appState.modal.sign = el.dataset.sign; paint(); }
+  else if (action === 'save-tx') saveTxFromModal();
+  else if (action === 'delete-tx') deleteTxFromModal();
+  else if (action === 'save-acc') saveAccFromModal();
+  else if (action === 'delete-acc') deleteAccFromModal();
+  else if (action === 'add-group') { appState.modal.draftGroups.push({ id: uid('grp'), name: 'New group', categories: [] }); paint(); }
+  else if (action === 'del-group') { appState.modal.draftGroups = appState.modal.draftGroups.filter(g => g.id !== el.dataset.group); paint(); }
+  else if (action === 'add-cat') { const g = appState.modal.draftGroups.find(g => g.id === el.dataset.group); if (g) g.categories.push({ id: uid('cat'), name: 'New category' }); paint(); }
+  else if (action === 'del-cat') { const g = appState.modal.draftGroups.find(g => g.id === el.dataset.group); if (g) g.categories = g.categories.filter(c => c.id !== el.dataset.cat); paint(); }
+  else if (action === 'save-cats') { persist({ ...appState.data, categoryGroups: appState.modal.draftGroups }); appState.modal = null; rerender(); }
+}
+
+// ---------- one-time setup (paste Firebase config, no code editing) ----------
+function parseFirebaseConfig(text) {
+  const get = (key) => {
+    const m = text.match(new RegExp(key + '\\s*:\\s*["\']([^"\']+)["\']'));
+    return m ? m[1] : '';
+  };
+  return { apiKey: get('apiKey'), authDomain: get('authDomain'), projectId: get('projectId') };
+}
+function renderSetupScreen(prefill, errorMsg) {
+  return `
+    <div class="fixed inset-0 bg-stone-100 flex items-center justify-center px-6">
+      <div class="w-full max-w-sm">
+        <div class="text-lg font-bold text-emerald-900 mb-1">Set up Kassa</div>
+        <div class="text-sm text-stone-500 mb-4">Paste the grey code box Firebase gave you below, then tap Continue. Do this once on this phone.</div>
+        ${errorMsg ? `<div class="text-xs text-red-600 mb-2">${escapeHtml(errorMsg)}</div>` : ''}
+        <textarea id="setup-input" rows="8" class="w-full bg-white border border-stone-200 rounded-xl p-3 text-xs font-mono text-stone-700 focus:outline-none focus:border-emerald-600 mb-3" placeholder="const firebaseConfig = {...}">${escapeHtml(prefill||'')}</textarea>
+        <button id="setup-continue" class="w-full py-2.5 rounded-xl bg-emerald-800 text-white font-medium text-sm">Continue</button>
+      </div>
+    </div>`;
+}
+function showSetup(prefill, errorMsg) {
+  root.innerHTML = renderSetupScreen(prefill, errorMsg);
+  document.getElementById('setup-continue').addEventListener('click', () => {
+    const text = document.getElementById('setup-input').value;
+    const cfg = parseFirebaseConfig(text);
+    if (!cfg.apiKey || !cfg.projectId) {
+      showSetup(text, "Couldn't find it in that text — paste the whole grey box, starting with const firebaseConfig.");
+      return;
+    }
+    try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (e) {}
+    startApp(cfg);
+  });
+}
+function showConnectError() {
+  root.innerHTML = `<div class="fixed inset-0 bg-stone-100 flex items-center justify-center px-8 text-center">
+    <div>
+      <div class="text-sm text-stone-600 mb-4">Couldn't connect. Make sure you published the Firestore rules, then try again.</div>
+      <button id="setup-redo" class="px-4 py-2.5 rounded-xl bg-emerald-800 text-white text-sm font-medium">Redo setup</button>
+    </div>
+  </div>`;
+  document.getElementById('setup-redo').addEventListener('click', () => {
+    try { localStorage.removeItem(LS_KEY); } catch (e) {}
+    showSetup('', '');
+  });
+}
+function startApp(cfg) {
+  paint();
+  firebase.initializeApp(cfg);
+  const db = firebase.firestore();
+  try { db.enablePersistence().catch(()=>{}); } catch (e) {}
+  docRef = db.collection('kassa').doc('shared');
+
+  docRef.onSnapshot((snap) => {
+    const incoming = (snap && snap.exists) ? { ...DEFAULT_DATA, ...snap.data() } : DEFAULT_DATA;
+    if (!snap || !snap.exists) docRef.set(DEFAULT_DATA).catch(()=>{});
+    appState.loading = false;
+    if (isEditingField || appState.modal) pendingData = incoming; else appState.data = incoming;
+    rerender();
+  }, () => {
+    if (!appState.data) { showConnectError(); return; }
+    appState.loading = false;
+    appState.saveError = true;
+    rerender();
+  });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(()=>{}); });
+  }
+}
+
+// ---------- state + boot ----------
+let appState = { data: null, loading: true, tab: 'budget', month: monthKeyOf(todayStr()), modal: null, saveError: false, refreshing: false, txFilterAcc: 'all' };
+let isEditingField = false;
+let pendingData = null;
+let docRef = null;
+
+const root = document.getElementById('root');
+root.addEventListener('click', onRootClick);
+root.addEventListener('focusin', onRootFocusIn);
+root.addEventListener('focusout', onRootFocusOut);
+root.addEventListener('change', onRootChange);
+
+const savedCfg = (() => {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) return null;
+    const cfg = JSON.parse(raw);
+    return (cfg && cfg.apiKey && cfg.projectId) ? cfg : null;
+  } catch (e) { return null; }
+})();
+
+if (savedCfg) {
+  startApp(savedCfg);
+} else {
+  showSetup('', '');
+}
+</script>
+</body>
+</html>
